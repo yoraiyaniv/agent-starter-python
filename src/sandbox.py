@@ -1,0 +1,229 @@
+"""Sandbox: replays a failing session on the exact agent config that produced it.
+
+Run it as its own process (`uv run src/sandbox.py`), separate from the live agent. The
+lessons service calls POST /run with scripted user turns and recorded tool outputs. The
+sandbox
+- fetches the agent config by id and builds the agent from THAT, not from current code,
+  and refuses to run if the stored config does not hash to the requested id,
+- gets its lessons from the service with the test id, so the service decides whether the
+  candidate lesson is in the bank (and records whether matching surfaced it),
+- gives the model the recorded tool schemas, with every tool a stand-in that returns the
+  recorded outputs. It imports none of the real tools, so no real account can be reached,
+- answers with a log of what the agent said and did.
+
+Settings: LESSONS_URL, LESSONS_AGENT_KEY (the same agent key as the live agent),
+SANDBOX_SECRET (the service sends it as a bearer token), PORT (default 8081).
+"""
+
+import asyncio
+import hmac
+import logging
+import os
+from importlib.metadata import version
+
+from aiohttp import web
+from dotenv import load_dotenv
+from livekit.agents import Agent, AgentSession, ToolError, function_tool
+
+from lessons import RULES_SLOT, _iso, config_id, enabled, lessons, trace_items
+
+load_dotenv(".env.local")
+logger = logging.getLogger("sandbox")
+
+MAX_PARALLEL_RUNS = 3
+DEFAULT_MAX_TURNS = 12
+DEFAULT_DEADLINE = 90.0
+
+
+def compose_instructions(config: dict, rules_prompt: str) -> str:
+    """The prompt the live agent had: its own instructions, then what lessons.py added."""
+    template = config.get("lessons_template", "")
+    if template:
+        return (
+            config["instructions"] + "\n\n" + template.replace(RULES_SLOT, rules_prompt)
+        )
+    return config["instructions"] + (f"\n\n{rules_prompt}" if rules_prompt else "")
+
+
+def make_tools(
+    config: dict,
+    stubs: list[dict],
+    test_id: str,
+    unstubbed: list[str],
+    calls: list[dict],
+) -> list:
+    """One stand-in per recorded tool, with its recorded name, description and schema."""
+    queues: dict[str, list[dict]] = {}
+    for stub in stubs:
+        queues.setdefault(stub["name"], []).append(stub)
+
+    tools = []
+    for schema in config["tools"]:
+        raw_schema = {k: schema[k] for k in ("name", "description", "parameters")}
+        tools.append(
+            _stand_in(
+                raw_schema, queues.get(schema["name"], []), test_id, unstubbed, calls
+            )
+        )
+    return tools
+
+
+def _stand_in(
+    schema: dict,
+    queue: list[dict],
+    test_id: str,
+    unstubbed: list[str],
+    calls: list[dict],
+):
+    name = schema["name"]
+
+    @function_tool(raw_schema=schema)
+    async def stand_in(raw_arguments: dict) -> str:
+        if name == "flag_mistake":
+            return "Noted. Continue helping the caller."
+        if name == "check_before_action":
+            # The one real call: matching must run for real, against the test's bank.
+            result = await lessons().check(
+                raw_arguments.get("action", ""),
+                raw_arguments.get("details", ""),
+                test_id,
+            )
+            calls.append(
+                {
+                    "t": _iso(),
+                    "type": "lessons_call",
+                    "endpoint": "check",
+                    "lesson_ids": result.lesson_ids,
+                    "ok": result.ok,
+                }
+            )
+            return result.result
+        if not queue:
+            unstubbed.append(name)
+            raise ToolError("This tool is unavailable in the test.")
+        stub = queue.pop(0)
+        if stub.get("is_error"):
+            raise ToolError(stub.get("output", ""))
+        return stub.get("output", "")
+
+    return stand_in
+
+
+async def converse(
+    config: dict, instructions: str, tools: list, turns: list[str]
+) -> tuple[list[dict], str]:
+    """Run the scripted turns on the recorded model. Returns trace items and end reason."""
+    session = AgentSession(llm=config["model"])
+    async with session:
+        await session.start(Agent(instructions=instructions, tools=tools))
+        for text in turns:
+            await session.run(user_input=text)
+    return trace_items(session.history), "turns_done"
+
+
+def to_log(items: list[dict], calls: list[dict]) -> list[dict]:
+    log = []
+    for item in items:
+        if item["type"] == "message":
+            log.append({"t": item["t"], "type": item["role"], "text": item["text"]})
+        else:
+            log.append({k: v for k, v in item.items() if k != "call_id"})
+    return sorted([*log, *calls], key=lambda entry: entry["t"])
+
+
+async def run_test(request: dict) -> dict:
+    """Run one test. Never raises: a failure comes back as status "error"."""
+    test_id, wanted = request["test_id"], request["config_id"]
+    result = {
+        "test_id": test_id,
+        "config_id": wanted,
+        "status": "error",
+        "log": [],
+        "ended_reason": "agent_error",
+        "unstubbed_tool_calls": [],
+        "warnings": [],
+    }
+    try:
+        client = lessons()
+        config = await client.get_config(wanted)
+        if config_id(config) != wanted:
+            result["error"] = "the stored config does not match the requested config_id"
+            return result
+        if config["model_options"]:
+            result["error"] = "model_options are not supported by the sandbox yet"
+            return result
+        if config["livekit_agents"] != version("livekit-agents"):
+            result["warnings"].append(
+                f"config was recorded on livekit-agents {config['livekit_agents']}, "
+                f"the sandbox runs {version('livekit-agents')}"
+            )
+
+        active = await client.active_for_test(test_id)
+        calls = [
+            {
+                "t": _iso(),
+                "type": "lessons_call",
+                "endpoint": "active",
+                "lesson_ids": [x["id"] for x in active.lessons],
+                "ok": True,
+            }
+        ]
+        unstubbed: list[str] = []
+        tools = make_tools(
+            config, request.get("tool_stubs", []), test_id, unstubbed, calls
+        )
+        instructions = compose_instructions(config, active.prompt)
+
+        max_turns = int(request.get("max_turns", DEFAULT_MAX_TURNS))
+        turns = [t["text"] for t in request["turns"]][:max_turns]
+        deadline = float(request.get("deadline_seconds", DEFAULT_DEADLINE))
+        try:
+            items, ended = await asyncio.wait_for(
+                converse(config, instructions, tools, turns), timeout=deadline
+            )
+            if len(request["turns"]) > max_turns:
+                ended = "max_turns"
+        except asyncio.TimeoutError:
+            items, ended = [], "timeout"
+
+        result.update(
+            status="ok",
+            ended_reason=ended,
+            log=to_log(items, calls),
+            unstubbed_tool_calls=unstubbed,
+        )
+    except Exception as e:
+        logger.exception("sandbox test %s failed", test_id)
+        result["error"] = f"{type(e).__name__}: {e}"[:500]
+    return result
+
+
+_slots = asyncio.Semaphore(MAX_PARALLEL_RUNS)
+
+
+async def handle_run(request: web.Request) -> web.Response:
+    secret = os.environ["SANDBOX_SECRET"]
+    sent = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    if not hmac.compare_digest(sent.encode(), secret.encode()):
+        raise web.HTTPUnauthorized()
+    try:
+        body = await request.json()
+        body["test_id"], body["config_id"], body["turns"]
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPBadRequest(
+            text="test_id, config_id and turns are required"
+        ) from None
+    async with _slots:
+        return web.json_response(await run_test(body))
+
+
+def make_app() -> web.Application:
+    app = web.Application()
+    app.add_routes([web.post("/run", handle_run)])
+    return app
+
+
+if __name__ == "__main__":
+    if not (os.environ.get("SANDBOX_SECRET") and enabled()):
+        raise SystemExit("Set SANDBOX_SECRET, LESSONS_URL and LESSONS_AGENT_KEY first.")
+    web.run_app(make_app(), port=int(os.environ.get("PORT", 8081)))

@@ -54,6 +54,10 @@ _ERRORS = (
 )
 
 
+def _test_header(test_id: str) -> dict | None:
+    return {"X-Lessons-Test": test_id} if test_id else None
+
+
 def _cut(text: str | None, n: int) -> str:
     return (text or "").strip()[:n]
 
@@ -114,10 +118,15 @@ class LessonsClient:
         )
 
     async def _call(
-        self, method: str, path: str, timeout: float, json: dict | None = None
+        self,
+        method: str,
+        path: str,
+        timeout: float,
+        json: dict | None = None,
+        headers: dict | None = None,
     ):
         async def go():
-            r = await self._http.request(method, path, json=json)
+            r = await self._http.request(method, path, json=json, headers=headers)
             r.raise_for_status()
             return r.json()
 
@@ -152,15 +161,22 @@ class LessonsClient:
                 return replace(self._active, stale=True)
             return Active(stale=True)
 
-    async def check(self, action: str, details: str = "") -> CheckResult:
-        """Rules for an action, right before it. Never raises, never takes over check_timeout."""
+    async def check(
+        self, action: str, details: str = "", test_id: str = ""
+    ) -> CheckResult:
+        """Rules for an action, right before it. Never raises, never takes over check_timeout.
+
+        With a test_id (sandbox runs only) the service matches against that test's bank.
+        """
         body = {
             "action": _cut(action, MAX_ACTION) or "unspecified action",
             "details": _cut(details, MAX_DETAILS),
             "agent": _cut(self.agent, 100),
         }
         try:
-            d = await self._call("POST", "/v1/check", self.check_timeout, body)
+            d = await self._call(
+                "POST", "/v1/check", self.check_timeout, body, _test_header(test_id)
+            )
             return CheckResult(
                 d["result"], d["check_id"], [x["id"] for x in d["lessons"]]
             )
@@ -235,24 +251,28 @@ class LessonsClient:
             logger.warning("could not register agent config: %r", e)
             return False
 
-    async def get_test(self, test_id: str) -> dict | None:
-        """The spec of a lesson test the service asked this agent to run, or None."""
-        try:
-            return await self._call("GET", f"/v1/tests/{test_id}", self.other_timeout)
-        except _ERRORS as e:
-            logger.warning("could not load lesson test %s: %r", test_id, e)
-            return None
+    async def get_config(self, config_id: str) -> dict:
+        """The full agent config registered under this id. Raises on any failure."""
+        return await self._call(
+            "GET", f"/v1/agent-configs/{config_id}", self.other_timeout
+        )
 
-    async def post_test_result(self, test_id: str, result: dict) -> bool:
-        """Send back what happened in a lesson test run."""
-        try:
-            await self._call(
-                "POST", f"/v1/tests/{test_id}/result", self.upload_timeout, result
-            )
-            return True
-        except _ERRORS as e:
-            logger.warning("could not send lesson test result: %r", e)
-            return False
+    async def active_for_test(self, test_id: str, limit: int = 15) -> Active:
+        """Rules as a test sees them. Never cached; raises on failure, so a test can't
+        silently run without the bank it is meant to use."""
+        d = await self._call(
+            "GET",
+            f"/v1/lessons/active?limit={limit}",
+            self.active_timeout,
+            headers=_test_header(test_id),
+        )
+        return Active(
+            prompt=d["prompt"],
+            total=d["total"],
+            all_in_prompt=d["all_in_prompt"],
+            check_tool=d["check_tool"],
+            lessons=d["lessons"],
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()

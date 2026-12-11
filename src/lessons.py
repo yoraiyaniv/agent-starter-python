@@ -79,19 +79,30 @@ def tool_schemas(tools: list) -> list[dict]:
     return sorted(schemas, key=lambda s: s["name"])
 
 
-def build_config(agent, model: str, rules_prompt: str = "") -> dict:
+RULES_SLOT = "{{RULES}}"
+
+
+def build_config(
+    agent, model: str, extra_instructions: str = "", rules_prompt: str = ""
+) -> dict:
     """What defines this agent's behavior, apart from the approved rules of the day.
 
-    Anything that varies per call (the rules block, times, the git sha) is left out, so
-    the same agent always gets the same id.
+    The instructions are stored in two parts, so a test can rebuild the exact prompt:
+    `instructions` (the agent's own) and `lessons_template` (what the lessons code adds
+    after it, with the rules block replaced by {{RULES}}). Anything that varies per call
+    (the rules, times, the git sha) is left out, so the same agent gets the same id.
     """
     instructions = agent.instructions
-    if rules_prompt:
-        instructions = instructions.replace(rules_prompt, "", 1)
+    template = ""
+    tail = "\n\n" + extra_instructions
+    if extra_instructions and instructions.endswith(tail):
+        instructions = instructions[: -len(tail)]
+        template = RULES_SLOT + extra_instructions[len(rules_prompt) :]
     return {
         "model": model,
         "model_options": {},
-        "instructions": instructions.strip(),
+        "instructions": instructions,
+        "lessons_template": template,
         "tools": tool_schemas(agent.tools),
         "livekit_agents": version("livekit-agents"),
     }
@@ -193,13 +204,16 @@ class Recorder:
         self._started_at = _iso()
         self.rules_in_force: list[str] = []
         self.rules_prompt = ""
+        self.extra_instructions = ""
         self.flags: list[dict] = []
         self.config: dict = {}
         self.config_id = ""
 
     def set_config(self, agent) -> None:
         """Record the exact configuration this session runs with. Call before it starts."""
-        self.config = build_config(agent, self._model, self.rules_prompt)
+        self.config = build_config(
+            agent, self._model, self.extra_instructions, self.rules_prompt
+        )
         self.config_id = config_id(self.config)
 
     def flag(self, note: str) -> None:
@@ -257,4 +271,5 @@ async def load_rules(recorder: Recorder) -> tuple[str, list]:
     if active.check_tool:
         instructions += "\n" + CHECK_INSTRUCTIONS
         tools.append(check_before_action)
+    recorder.extra_instructions = instructions
     return instructions, tools

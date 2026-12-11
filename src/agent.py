@@ -12,7 +12,6 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
-from lesson_replay import run_lesson_test, test_job_id
 from lessons import Recorder, load_rules
 from technion import browser as technion_browser
 from technion.tools import TECHNION_TOOLS
@@ -25,15 +24,9 @@ load_dotenv(".env.local")
 
 
 class Assistant(Agent):
-    def __init__(
-        self,
-        extra_instructions: str = "",
-        tools: list | None = None,
-        real_tools: list = TECHNION_TOOLS,
-    ) -> None:
-        # `real_tools` is empty only in lesson tests, which pass stand-ins in `tools`.
+    def __init__(self, extra_instructions: str = "", tools: list | None = None) -> None:
         super().__init__(
-            tools=[*real_tools, *(tools or [])],
+            tools=[*TECHNION_TOOLS, *(tools or [])],
             instructions=textwrap.dedent(
                 """\
                 You are the Technion student support assistant, a voice agent that helps Technion students with their day-to-day university stuff: Moodle, SAP, grades, registration, schedules, and similar services.
@@ -126,20 +119,6 @@ server = AgentServer()
 
 @server.rtc_session(agent_name="my-agent")
 async def my_agent(ctx: JobContext):
-    # The lessons service can ask this agent to replay a session with a candidate rule.
-    # That runs text-only with stand-in tools; no real tool or browser is ever created.
-    test_id = test_job_id(ctx)
-    if test_id:
-        await run_lesson_test(
-            ctx,
-            test_id,
-            make_agent=lambda instructions, tools: Assistant(
-                instructions, tools, real_tools=[]
-            ),
-            real_tools=TECHNION_TOOLS,
-        )
-        return
-
     # Each session gets its own fresh browser; nothing is kept afterwards
     ctx.add_shutdown_callback(technion_browser.close)
 

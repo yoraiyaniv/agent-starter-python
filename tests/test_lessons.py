@@ -116,8 +116,9 @@ async def test_finish_skips_empty_sessions(monkeypatch) -> None:
     await _recorder().finish()
 
 
-def _agent(instructions: str, tools: list):
-    return SimpleNamespace(instructions=instructions, tools=tools)
+def _agent(instructions: str, tools: list, extra: str = ""):
+    full = instructions + ("\n\n" + extra if extra else "")
+    return SimpleNamespace(instructions=full, tools=tools)
 
 
 @function_tool
@@ -130,25 +131,48 @@ async def lookup(city: str) -> str:
     return city
 
 
-def test_config_id_ignores_the_rules_block_and_changes_with_the_config() -> None:
+def test_config_id_ignores_the_rules_and_changes_with_the_config() -> None:
     base = "You are an assistant."
-    rules = "# Lessons from past calls\n\n- Confirm the date"
+    flag = "\n# Mistakes\n- Flag them."
+    rules_a = "# Lessons\n\n- Confirm the date"
+    rules_b = "# Lessons\n\n- Something else"
 
-    plain = lessons.build_config(_agent(base, [lookup]), "m")
-    with_rules = lessons.build_config(
-        _agent(base + "\n\n" + rules, [lookup]), "m", rules
-    )
-    other_prompt = lessons.build_config(_agent(base + " Be brief.", [lookup]), "m")
-    no_tools = lessons.build_config(_agent(base, []), "m")
-    other_model = lessons.build_config(_agent(base, [lookup]), "n")
+    def config(instructions=base, tools=(lookup,), model="m", rules=rules_a):
+        extra = rules + flag
+        agent = _agent(instructions, list(tools), extra)
+        return lessons.build_config(agent, model, extra, rules)
 
     ids = [
         lessons.config_id(c)
-        for c in (plain, with_rules, other_prompt, no_tools, other_model)
+        for c in (
+            config(),
+            config(rules=rules_b),  # other rules, same agent
+            config(instructions=base + " Be brief."),
+            config(tools=()),
+            config(model="n"),
+        )
     ]
     assert ids[0] == ids[1]
     assert len(set(ids)) == 4
-    assert plain["tools"][0]["name"] == "lookup"
+
+
+def test_config_splits_the_prompt_so_a_test_can_rebuild_it_exactly() -> None:
+    import sandbox
+
+    rules = "# Lessons\n\n- Confirm the date"
+    extra = rules + "\n# Mistakes\n- Flag them."
+    config = lessons.build_config(
+        _agent("You are an assistant.", [lookup], extra), "m", extra, rules
+    )
+
+    assert config["instructions"] == "You are an assistant."
+    assert config["lessons_template"].startswith(lessons.RULES_SLOT)
+    assert (
+        sandbox.compose_instructions(config, rules)
+        == "You are an assistant.\n\n" + extra
+    )
+    # the same agent with other rules: only the rules block differs
+    assert "- New rule" in sandbox.compose_instructions(config, "- New rule")
 
 
 async def test_finish_registers_the_config_once_and_references_it(monkeypatch) -> None:
