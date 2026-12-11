@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import textwrap
 
@@ -13,6 +14,7 @@ from livekit.agents import (
 from livekit.plugins import ai_coustics
 
 from lessons import Recorder, load_rules
+from technion import auth as technion_auth
 from technion import browser as technion_browser
 from technion.tools import TECHNION_TOOLS
 
@@ -38,7 +40,7 @@ class Assistant(Agent):
 
                 # Language
 
-                - Speak Hebrew or English. Reply in the language the student uses, and switch if they switch.
+                - Speak Hebrew by default. If the student speaks English, reply in English, and switch if they switch.
                 - In Hebrew, use natural spoken Hebrew, not formal written Hebrew. Say service names the way students do (Moodle, SAP).
 
                 # Output rules
@@ -52,12 +54,12 @@ class Assistant(Agent):
 
                 All your tools are read-only: you can look things up but never change, submit, register, or pay for anything.
 
-                Login. Every session starts logged out, and Moodle and SAP tools need a login first.
-                - Before the first Moodle or SAP request, call the login tool with no arguments. It uses the login saved from before, so the student usually only needs the code.
-                - If it says there is no saved login, ask the student for their Technion Microsoft email, then their password, one at a time. Voice mishears these, so ask them to spell each one slowly, character by character, and read the email back to confirm. Then call the login tool with both. It saves them for next time, so tell the student they won't need to say them again.
+                Login. Every session starts logged out. Moodle and SAP share one Microsoft login, so log in once and both work.
+                - Before the first Moodle or SAP request, ask the student for their first name, then call the login tool with it.
+                - If it says there is no saved login for that name, ask for their Technion Microsoft email, then their password, one at a time. Voice mishears these, so ask them to spell each one slowly, character by character, and read the email back to confirm. Then call the login tool again with the name, email, and password. It saves them under that name, so next time they only need to say their name and the code.
                 - Never read the password back, and never say it in any reply.
                 - If the login is rejected, say the email or password didn't work and ask them to spell it again, starting with the one you're least sure about. The new values replace the saved ones.
-                - If it asks for a code, ask the student to read the six digit code from their authenticator app, then submit it. Pass the digits only. If the code is rejected, ask for the current one.
+                - If it asks for a code, ask the student to read the six digit code from their authenticator app. As soon as they say it, call the submit code tool with the digits only. They may say the digits in Hebrew or English words, such as "four four three nine zero seven": turn them into digits like 443907. Never say the code was sent until the tool returns. If the code is rejected, ask for the current one.
                 - If it asks for phone approval, tell the student to approve the sign-in on their phone and enter the number shown, then tell the tool when they're done.
 
                 Moodle. For deadlines, ask how far ahead they care about (default two weeks). To read a course's announcements, list their courses first to get the course id.
@@ -135,6 +137,37 @@ async def my_agent(ctx: JobContext):
         llm=LLM_MODEL,
     )
 
+    # While Microsoft waits for the MFA code, submit it as soon as the student says it, instead of
+    # relying on the model to call the tool. The result is then passed to the model to say out loud.
+    pending_tasks: set[asyncio.Task] = set()
+
+    async def submit_spoken_code(code: str) -> None:
+        try:
+            result = await technion_auth.submit_code(code)
+            status = result.get("status")
+            if status == "logged_in":
+                note = "The login finished. Tell the student they're logged in to Moodle and SAP, then ask what they need."
+            elif status == "need_code":
+                note = "Microsoft did not accept that code. Ask the student for the current six digit code."
+            else:
+                note = f"Microsoft needs one more step: {result}. Guide the student through it."
+        except Exception as e:
+            note = f"Submitting the code failed: {e}. Tell the student and ask how to proceed."
+        try:
+            session.current_agent.duplex_session.append_commentary(note)
+        except Exception:
+            session.generate_reply(instructions=note)
+
+    @session.on("conversation_item_added")
+    def on_item(ev) -> None:
+        item = ev.item
+        if getattr(item, "role", None) != "user" or not technion_auth.awaiting_code:
+            return
+        if code := technion_auth.extract_code(item.text_content or ""):
+            task = asyncio.create_task(submit_spoken_code(code))
+            pending_tasks.add(task)
+            task.add_done_callback(pending_tasks.discard)
+
     # Approved rules from past calls (lessons service), added to the instructions.
     # At call end the full session is uploaded; the service investigates it. The agent
     # never writes lessons itself, and `flag_mistake` only marks the session as a hint.
@@ -174,7 +207,7 @@ async def my_agent(ctx: JobContext):
 
     # Speak first: greet the user before they say anything
     await session.generate_reply(
-        instructions="Enthusiastically greet the user and offer to help."
+        instructions="Greet the student in Hebrew, casually and briefly, and offer to help. Only use English if they speak English to you."
     )
 
 

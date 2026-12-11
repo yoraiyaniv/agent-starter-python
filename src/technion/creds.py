@@ -6,12 +6,15 @@ File format (~/.technion-agent/credentials.json, chmod 600, outside the repo):
 Add someone: `uv run python -m technion.creds add alice alice@campus.technion.ac.il`
 """
 
+import difflib
 import getpass
 import json
 import os
 import sys
 
 from .config import CREDS_FILE
+
+NO_LOGIN = "No saved login for that name. Ask the user for their email and password."
 
 
 def _read() -> dict:
@@ -25,12 +28,16 @@ def names() -> list[str]:
 def load(name: str | None = None) -> tuple[str, str]:
     people = {k.lower(): v for k, v in _read().items()}
     if not people:
-        raise LookupError("No saved login. Ask the user for their email and password.")
+        raise LookupError(NO_LOGIN)
     name = (name or os.getenv("TECHNION_USER") or "").strip().lower()
     if not name and len(people) == 1:
         name = next(iter(people))
     if name not in people:
-        raise LookupError(f"Unknown name '{name}'. Known names: {', '.join(names())}")
+        # Voice transcription spells names differently each time, so allow a close match.
+        close = difflib.get_close_matches(name, list(people), n=1, cutoff=0.6)
+        if not close:
+            raise LookupError(NO_LOGIN)
+        name = close[0]
     return people[name]["email"], people[name]["password"]
 
 
