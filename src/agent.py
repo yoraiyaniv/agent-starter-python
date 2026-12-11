@@ -12,19 +12,28 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
-from lessons import Drafter, load_rules
+from lesson_replay import run_lesson_test, test_job_id
+from lessons import Recorder, load_rules
 from technion import browser as technion_browser
 from technion.tools import TECHNION_TOOLS
 
 logger = logging.getLogger("agent")
 
+LLM_MODEL = "openai/gpt-live-1"
+
 load_dotenv(".env.local")
 
 
 class Assistant(Agent):
-    def __init__(self, extra_instructions: str = "", tools: list | None = None) -> None:
+    def __init__(
+        self,
+        extra_instructions: str = "",
+        tools: list | None = None,
+        real_tools: list = TECHNION_TOOLS,
+    ) -> None:
+        # `real_tools` is empty only in lesson tests, which pass stand-ins in `tools`.
         super().__init__(
-            tools=[*TECHNION_TOOLS, *(tools or [])],
+            tools=[*real_tools, *(tools or [])],
             instructions=textwrap.dedent(
                 """\
                 You are the Technion student support assistant, a voice agent that helps Technion students with their day-to-day university stuff: Moodle, SAP, grades, registration, schedules, and similar services.
@@ -117,6 +126,20 @@ server = AgentServer()
 
 @server.rtc_session(agent_name="my-agent")
 async def my_agent(ctx: JobContext):
+    # The lessons service can ask this agent to replay a session with a candidate rule.
+    # That runs text-only with stand-in tools; no real tool or browser is ever created.
+    test_id = test_job_id(ctx)
+    if test_id:
+        await run_lesson_test(
+            ctx,
+            test_id,
+            make_agent=lambda instructions, tools: Assistant(
+                instructions, tools, real_tools=[]
+            ),
+            real_tools=TECHNION_TOOLS,
+        )
+        return
+
     # Each session gets its own fresh browser; nothing is kept afterwards
     ctx.add_shutdown_callback(technion_browser.close)
 
@@ -130,15 +153,15 @@ async def my_agent(ctx: JobContext):
     # GPT-Live replaces the STT, LLM, and TTS pipeline and decides when each turn starts and ends.
     # See https://docs.livekit.io/agents/models/realtime/gpt-live/
     session = AgentSession(
-        llm="openai/gpt-live-1",
+        llm=LLM_MODEL,
     )
 
     # Approved rules from past calls (lessons service), added to the instructions.
-    # The drafter makes at most one draft rule per call: when the LLM flags a mistake,
-    # or at call end if it didn't. A person approves drafts before any agent sees them.
-    drafter = Drafter(session, source=ctx.room.name)
-    extra_instructions, extra_tools = await load_rules(drafter)
-    ctx.add_shutdown_callback(drafter.finish)
+    # At call end the full session is uploaded; the service investigates it. The agent
+    # never writes lessons itself, and `flag_mistake` only marks the session as a hint.
+    recorder = Recorder(session, session_id=ctx.room.name, model=LLM_MODEL)
+    extra_instructions, extra_tools = await load_rules(recorder)
+    ctx.add_shutdown_callback(recorder.finish)
 
     # Start the session, which initializes the voice pipeline and warms up the models
     await session.start(

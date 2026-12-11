@@ -94,6 +94,7 @@ class LessonsClient:
         active_timeout: float = 1.5,
         active_ttl: float = 60.0,
         other_timeout: float = 5.0,
+        upload_timeout: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.agent = agent
@@ -101,6 +102,7 @@ class LessonsClient:
         self.active_timeout = active_timeout
         self.active_ttl = active_ttl
         self.other_timeout = other_timeout
+        self.upload_timeout = upload_timeout
         self._active: Active | None = None
         self._active_at = 0.0
         self._http = httpx.AsyncClient(
@@ -211,6 +213,34 @@ class LessonsClient:
             return True
         except _ERRORS as e:
             logger.warning("could not send feedback: %r", e)
+            return False
+
+    async def upload_session(self, trace: dict) -> bool:
+        """Send the full record of a finished session for the service to investigate."""
+        try:
+            await self._call("POST", "/v1/sessions", self.upload_timeout, trace)
+            return True
+        except _ERRORS as e:
+            logger.warning("could not upload session: %r", e)
+            return False
+
+    async def get_test(self, test_id: str) -> dict | None:
+        """The spec of a lesson test the service asked this agent to run, or None."""
+        try:
+            return await self._call("GET", f"/v1/tests/{test_id}", self.other_timeout)
+        except _ERRORS as e:
+            logger.warning("could not load lesson test %s: %r", test_id, e)
+            return None
+
+    async def post_test_result(self, test_id: str, result: dict) -> bool:
+        """Send back what happened in a lesson test run."""
+        try:
+            await self._call(
+                "POST", f"/v1/tests/{test_id}/result", self.upload_timeout, result
+            )
+            return True
+        except _ERRORS as e:
+            logger.warning("could not send lesson test result: %r", e)
             return False
 
     async def aclose(self) -> None:
