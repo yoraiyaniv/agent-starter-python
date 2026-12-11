@@ -13,23 +13,30 @@ def _wrap(err: Exception) -> ToolError:
 
 
 @function_tool
-async def technion_login(email: str | None = None, password: str | None = None) -> dict:
-    """Log the user into Technion Moodle and SAP with their Microsoft account.
+async def technion_login(
+    name: str, email: str | None = None, password: str | None = None
+) -> dict:
+    """Log the user into Technion Moodle and SAP, which share one Microsoft login.
 
-    Call this before any Moodle or SAP tool. First call it with no arguments to use
-    the saved login. If it says there is no saved login, ask the user for their
-    email and password and call it again with both: they are then saved on this
-    machine for next time. If the result is need_code, ask the user for the six digit
-    code from their authenticator app and pass it to technion_submit_code. If it is
-    need_approval, tell the user to approve the sign-in on their phone and enter the
-    number shown, then call technion_finish_approval. Never say or repeat the password.
+    Call this once, before any Moodle or SAP tool. First call it with just the user's
+    first name to use the login saved under that name. If it says there is no saved
+    login for that name, ask the user for their email and password and call it again
+    with the name, email and password: they are then saved under that name, so next
+    time the name alone is enough. If the result is need_code, ask the user for the
+    six digit code from their authenticator app and pass it to technion_submit_code.
+    If it is need_approval, tell the user to approve the sign-in on their phone and
+    enter the number shown, then call technion_finish_approval. Never say or repeat
+    the password.
 
     Args:
-        email: The user's Technion Microsoft email address. Omit to use the saved login.
-        password: The user's Microsoft password, exactly as given. Omit to use the saved login.
+        name: The user's first name. It identifies their saved login.
+        email: The user's Technion Microsoft email address. Only when saving a new login.
+        password: The user's Microsoft password, exactly as given. Only when saving a new login.
     """
     try:
-        return await auth.start_login(email.strip() if email else None, password)
+        return await auth.start_login(
+            name.strip(), email.strip() if email else None, password
+        )
     except Exception as e:
         raise _wrap(e) from e
 
