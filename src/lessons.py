@@ -9,13 +9,16 @@ The agent only reports. It never writes lessons itself (see the investigator spe
 Disabled (no-ops) when LESSONS_URL or LESSONS_AGENT_KEY is not set.
 """
 
+import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timezone
 from functools import cache
+from importlib.metadata import version
 
 from livekit.agents import AgentSession, RunContext, function_tool, llm
+from livekit.agents.llm import utils as llm_utils
 
 from lessons_client import LessonsClient
 
@@ -65,6 +68,41 @@ async def check_before_action(
         details: Key details without personal data, e.g. "yearly plan".
     """
     return (await lessons().check(action, details)).result
+
+
+def tool_schemas(tools: list) -> list[dict]:
+    """Name, description and parameters of each tool, exactly as the model sees them."""
+    schemas = []
+    for tool in tools:
+        raw = getattr(tool.info, "raw_schema", None)
+        schemas.append(raw or llm_utils.build_legacy_openai_schema(tool)["function"])
+    return sorted(schemas, key=lambda s: s["name"])
+
+
+def build_config(agent, model: str, rules_prompt: str = "") -> dict:
+    """What defines this agent's behavior, apart from the approved rules of the day.
+
+    Anything that varies per call (the rules block, times, the git sha) is left out, so
+    the same agent always gets the same id.
+    """
+    instructions = agent.instructions
+    if rules_prompt:
+        instructions = instructions.replace(rules_prompt, "", 1)
+    return {
+        "model": model,
+        "model_options": {},
+        "instructions": instructions.strip(),
+        "tools": tool_schemas(agent.tools),
+        "livekit_agents": version("livekit-agents"),
+    }
+
+
+def config_id(config: dict) -> str:
+    blob = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "cfg_" + hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+_registered: set[str] = set()  # configs this process already sent to the service
 
 
 def _iso(epoch: float | None = None) -> str:
@@ -124,12 +162,14 @@ def build_trace(
     rules_in_force: list[str],
     flags: list[dict],
     ended_reason: str = "",
+    config_id: str = "",
 ) -> dict:
     """The record the service investigates. Oldest items are dropped past 1 MB."""
     trace = {
         "session_id": session_id,
         "agent": "livekit-voice",
         "agent_version": os.environ.get("AGENT_VERSION") or "unknown",
+        "config_id": config_id,
         "model": model,
         "started_at": started_at,
         "ended_at": _iso(),
@@ -152,7 +192,15 @@ class Recorder:
         self._model = model
         self._started_at = _iso()
         self.rules_in_force: list[str] = []
+        self.rules_prompt = ""
         self.flags: list[dict] = []
+        self.config: dict = {}
+        self.config_id = ""
+
+    def set_config(self, agent) -> None:
+        """Record the exact configuration this session runs with. Call before it starts."""
+        self.config = build_config(agent, self._model, self.rules_prompt)
+        self.config_id = config_id(self.config)
 
     def flag(self, note: str) -> None:
         """A hint for the service. It never starts anything on its own."""
@@ -167,6 +215,7 @@ class Recorder:
             rules_in_force=self.rules_in_force,
             flags=self.flags,
             ended_reason=ended_reason,
+            config_id=self.config_id,
         )
 
     async def finish(self) -> None:
@@ -176,6 +225,9 @@ class Recorder:
         trace = self.trace()
         if len(trace["items"]) < 2:
             return
+        new_config = self.config_id and self.config_id not in _registered
+        if new_config and await lessons().register_config(self.config_id, self.config):
+            _registered.add(self.config_id)
         await lessons().upload_session(trace)
 
 
@@ -199,6 +251,7 @@ async def load_rules(recorder: Recorder) -> tuple[str, list]:
         return "", []
     active = await lessons().active()
     recorder.rules_in_force = [x["id"] for x in active.lessons]
+    recorder.rules_prompt = active.prompt
     instructions = active.prompt + "\n" + FLAG_INSTRUCTIONS
     tools = [flag_mistake_tool(recorder)]
     if active.check_tool:

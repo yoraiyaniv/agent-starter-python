@@ -163,9 +163,12 @@ async def my_agent(ctx: JobContext):
     extra_instructions, extra_tools = await load_rules(recorder)
     ctx.add_shutdown_callback(recorder.finish)
 
+    agent = Assistant(extra_instructions, extra_tools)
+    recorder.set_config(agent)
+
     # Start the session, which initializes the voice pipeline and warms up the models
     await session.start(
-        agent=Assistant(extra_instructions, extra_tools),
+        agent=agent,
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(

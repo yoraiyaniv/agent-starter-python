@@ -224,6 +224,17 @@ class LessonsClient:
             logger.warning("could not upload session: %r", e)
             return False
 
+    async def register_config(self, config_id: str, config: dict) -> bool:
+        """Store the full agent config under its id. Idempotent: same id, same config."""
+        try:
+            await self._call(
+                "PUT", f"/v1/agent-configs/{config_id}", self.other_timeout, config
+            )
+            return True
+        except _ERRORS as e:
+            logger.warning("could not register agent config: %r", e)
+            return False
+
     async def get_test(self, test_id: str) -> dict | None:
         """The spec of a lesson test the service asked this agent to run, or None."""
         try:

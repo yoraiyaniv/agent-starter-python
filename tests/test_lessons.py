@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from livekit.agents import llm
+from livekit.agents import function_tool, llm
 
 import lessons
 from lessons_client import LessonsClient
@@ -114,3 +114,63 @@ async def test_finish_skips_empty_sessions(monkeypatch) -> None:
     monkeypatch.setattr(lessons, "lessons", lambda: pytest.fail("should not upload"))
 
     await _recorder().finish()
+
+
+def _agent(instructions: str, tools: list):
+    return SimpleNamespace(instructions=instructions, tools=tools)
+
+
+@function_tool
+async def lookup(city: str) -> str:
+    """Look something up.
+
+    Args:
+        city: The city.
+    """
+    return city
+
+
+def test_config_id_ignores_the_rules_block_and_changes_with_the_config() -> None:
+    base = "You are an assistant."
+    rules = "# Lessons from past calls\n\n- Confirm the date"
+
+    plain = lessons.build_config(_agent(base, [lookup]), "m")
+    with_rules = lessons.build_config(
+        _agent(base + "\n\n" + rules, [lookup]), "m", rules
+    )
+    other_prompt = lessons.build_config(_agent(base + " Be brief.", [lookup]), "m")
+    no_tools = lessons.build_config(_agent(base, []), "m")
+    other_model = lessons.build_config(_agent(base, [lookup]), "n")
+
+    ids = [
+        lessons.config_id(c)
+        for c in (plain, with_rules, other_prompt, no_tools, other_model)
+    ]
+    assert ids[0] == ids[1]
+    assert len(set(ids)) == 4
+    assert plain["tools"][0]["name"] == "lookup"
+
+
+async def test_finish_registers_the_config_once_and_references_it(monkeypatch) -> None:
+    monkeypatch.setenv("LESSONS_URL", "http://lessons.test")
+    monkeypatch.setenv("LESSONS_AGENT_KEY", "key")
+    monkeypatch.setattr(lessons, "_registered", set())
+    registered, sent = [], []
+
+    class Fake:
+        async def register_config(self, config_id: str, config: dict) -> bool:
+            registered.append(config_id)
+            return True
+
+        async def upload_session(self, trace: dict) -> bool:
+            sent.append(trace)
+            return True
+
+    monkeypatch.setattr(lessons, "lessons", lambda: Fake())
+    for _ in range(2):
+        recorder = _recorder(_history())
+        recorder.set_config(_agent("You are an assistant.", [lookup]))
+        await recorder.finish()
+
+    assert len(registered) == 1
+    assert sent[0]["config_id"] == sent[1]["config_id"] == registered[0]
