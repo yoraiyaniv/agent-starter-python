@@ -58,7 +58,7 @@ def _request(**extra) -> dict:
     }
 
 
-async def _fake_converse(config, instructions, tools, turns):
+async def _fake_converse(config, instructions, tools, turns, warnings):
     sap = next(t for t in tools if t.info.name == "sap_grades")
     with contextlib.suppress(ToolError):
         await sap(raw_arguments={})
@@ -162,3 +162,22 @@ def test_the_sandbox_never_imports_real_tools() -> None:
         for alias in (node.names if isinstance(node, ast.Import) else [None])
     }
     assert not {"technion", "agent", "playwright"} & imported
+
+
+def test_check_heard_flags_a_turn_the_model_misheard() -> None:
+    from livekit.agents import llm
+
+    history = llm.ChatContext()
+    history.add_message(role="user", content=" Hi, please log me in")
+    history.add_message(role="assistant", content="Sure.")
+    history.add_message(role="user", content="what is the grade")
+    warnings: list[str] = []
+
+    sandbox.check_heard(
+        history,
+        ["Hi, please log me in", "Okay, so what is my grade?", "Thanks"],
+        warnings,
+    )
+
+    assert len(warnings) == 2  # turn 2 misheard, turn 3 never heard
+    assert warnings[0].startswith("turn 2") and warnings[1].startswith("turn 3")

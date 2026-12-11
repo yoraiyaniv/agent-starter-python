@@ -16,6 +16,7 @@ SANDBOX_SECRET (the service sends it as a bearer token), PORT (default 8081).
 """
 
 import asyncio
+import difflib
 import hmac
 import logging
 import os
@@ -25,7 +26,15 @@ from importlib.metadata import version
 from aiohttp import web
 from dotenv import load_dotenv
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, ToolError, function_tool, llm
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    ToolError,
+    function_tool,
+    inference,
+    llm,
+)
+from livekit.agents.utils import http_context
 from livekit.agents.voice import io
 
 from lessons import RULES_SLOT, _iso, config_id, enabled, lessons, trace_items
@@ -33,7 +42,12 @@ from lessons import RULES_SLOT, _iso, config_id, enabled, lessons, trace_items
 load_dotenv(".env.local")
 logger = logging.getLogger("sandbox")
 
+RATE, CHUNK = 24000, 480  # microphone: 24 kHz mono, 20 ms frames
 SETTLE_TIMEOUT = 40.0  # per turn
+START_WAIT = 3.0  # the model session needs a moment before it can hear
+HEARD_MIN_RATIO = 0.8
+TTS_MODEL = os.environ.get("SANDBOX_TTS_MODEL") or "fishaudio/s2.1-pro"
+TTS_VOICE = os.environ.get("SANDBOX_TTS_VOICE") or "fa4c9eb3dccc4806b382b40d61c6b10a"
 MAX_PARALLEL_RUNS = 3
 DEFAULT_MAX_TURNS = 12
 DEFAULT_DEADLINE = 90.0
@@ -113,24 +127,52 @@ def _stand_in(
     return stand_in
 
 
-class SilentInput(io.AudioInput):
-    """A microphone that hears silence, paced like real time.
+class SpeechInput(io.AudioInput):
+    """A microphone: silence, or speech queued with `speak`, paced like real time.
 
-    A full-duplex model such as gpt-live-1 runs on the clock of its incoming audio. With
-    no microphone it never speaks, even when asked, so typed turns need this to be heard.
+    A full-duplex model such as gpt-live-1 runs on the clock of its incoming audio, and
+    only delegates work to its tool-calling backend after it HEARS a request. Typed turns
+    never trigger that, so each recorded user turn is spoken to it with TTS. The voice
+    only has to be understood: the model's own transcript of what it heard is compared
+    with the original text.
     """
 
     def __init__(self) -> None:
-        super().__init__(label="silence")
+        super().__init__(label="speech")
+        self._queue: list[bytes] = []
 
     async def __anext__(self) -> rtc.AudioFrame:
         await asyncio.sleep(0.02)
+        data = self._queue.pop(0) if self._queue else bytes(CHUNK * 2)
         return rtc.AudioFrame(
-            data=bytes(480 * 2),
-            sample_rate=24000,
+            data=data,
+            sample_rate=RATE,
             num_channels=1,
-            samples_per_channel=480,
+            samples_per_channel=CHUNK,
         )
+
+    async def speak(self, tts: inference.TTS, text: str) -> None:
+        """Queue the speech, and return once it has been played into the session."""
+        pcm, resampler = bytearray(), None
+        async for audio in tts.synthesize(text):
+            frame = audio.frame
+            if (frame.sample_rate, frame.num_channels) == (RATE, 1):
+                frames = [frame]
+            else:
+                resampler = resampler or rtc.AudioResampler(
+                    frame.sample_rate, RATE, num_channels=frame.num_channels
+                )
+                frames = resampler.push(frame)
+            pcm += b"".join(bytes(f.data) for f in frames)
+        if resampler:
+            pcm += b"".join(bytes(f.data) for f in resampler.flush())
+        step = CHUNK * 2
+        self._queue += [
+            bytes(pcm[i : i + step]).ljust(step, b"\0")
+            for i in range(0, len(pcm), step)
+        ]
+        while self._queue:
+            await asyncio.sleep(0.05)
 
 
 class NullAudioOutput(io.AudioOutput):
@@ -157,7 +199,7 @@ class NullAudioOutput(io.AudioOutput):
         pass
 
 
-async def settle(session: AgentSession, agent: Agent, quiet: float = 2.0) -> None:
+async def settle(session: AgentSession, agent: Agent, quiet: float = 4.0) -> None:
     """Wait until the agent is done with a turn.
 
     A model like gpt-live-1 hands tool work to a backend that runs in the background and
@@ -179,21 +221,75 @@ async def settle(session: AgentSession, agent: Agent, quiet: float = 2.0) -> Non
             return
 
 
+def _words(text: str) -> list[str]:
+    return "".join(c.lower() if c.isalnum() else " " for c in text).split()
+
+
+def check_heard(
+    history: llm.ChatContext, turns: list[str], warnings: list[str]
+) -> None:
+    """Warn when the model's transcript of a spoken turn differs from the original text.
+
+    The transcript of a turn can land in the history after the model has started
+    answering, so this runs once at the end, matching user messages to turns in order.
+    """
+    heard = [
+        m.text_content
+        for m in history.messages()
+        if m.role == "user" and m.text_content
+    ]
+    for i, said in enumerate(turns):
+        got = heard[i] if i < len(heard) else ""
+        ratio = difflib.SequenceMatcher(None, _words(said), _words(got)).ratio()
+        if ratio < HEARD_MIN_RATIO:
+            warnings.append(
+                f"turn {i + 1}: the model heard {got!r} instead of {said!r}"
+            )
+
+
 async def converse(
-    config: dict, instructions: str, tools: list, turns: list[str]
+    config: dict,
+    instructions: str,
+    tools: list,
+    turns: list[str],
+    warnings: list[str],
 ) -> tuple[list[dict], str]:
-    """Run the scripted turns on the recorded model. Returns trace items and end reason."""
+    """Run the scripted turns on the recorded model. Returns trace items and end reason.
+
+    A realtime model hears each turn spoken. Any other model is sent the text.
+    """
     session = AgentSession(llm=config["model"])
-    if isinstance(session.llm, llm.RealtimeModel):
-        session.input.audio = SilentInput()
+    realtime = isinstance(session.llm, llm.RealtimeModel)
+    if realtime:
+        mic = SpeechInput()
+        session.input.audio = mic
         session.output.audio = NullAudioOutput()
     agent = Agent(instructions=instructions, tools=tools)
-    async with session:
+    async with http_context.open(), session:
         await session.start(agent)
+        if realtime:
+            await asyncio.sleep(START_WAIT)
+            tts = inference.TTS(model=TTS_MODEL, voice=TTS_VOICE)
         for text in turns:
-            await session.run(user_input=text)
+            if not realtime:
+                await session.run(user_input=text)
+            else:
+                before = len(session.history.items)
+                await mic.speak(tts, text)
+                await _wait_for_reply(session, before)
             await settle(session, agent)
+    if realtime:
+        check_heard(session.history, turns, warnings)
     return trace_items(session.history), "turns_done"
+
+
+async def _wait_for_reply(session: AgentSession, since: int) -> None:
+    """Wait until the model has started answering the turn just spoken."""
+    for _ in range(int(SETTLE_TIMEOUT / 0.25)):
+        await asyncio.sleep(0.25)
+        new = session.history.items[since:]
+        if any(i.type == "message" and i.role == "assistant" for i in new):
+            return
 
 
 def to_log(items: list[dict], calls: list[dict]) -> list[dict]:
@@ -254,7 +350,8 @@ async def run_test(request: dict) -> dict:
         deadline = float(request.get("deadline_seconds", DEFAULT_DEADLINE))
         try:
             items, ended = await asyncio.wait_for(
-                converse(config, instructions, tools, turns), timeout=deadline
+                converse(config, instructions, tools, turns, result["warnings"]),
+                timeout=deadline,
             )
             if len(request["turns"]) > max_turns:
                 ended = "max_turns"
