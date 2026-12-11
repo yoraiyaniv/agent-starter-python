@@ -122,7 +122,7 @@ def _iso(epoch: float | None = None) -> str:
         if epoch
         else datetime.now(timezone.utc)
     )
-    return when.isoformat(timespec="seconds")
+    return when.isoformat(timespec="milliseconds")
 
 
 def trace_items(history: llm.ChatContext) -> list[dict]:

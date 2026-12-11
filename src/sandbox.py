@@ -19,17 +19,21 @@ import asyncio
 import hmac
 import logging
 import os
+import time
 from importlib.metadata import version
 
 from aiohttp import web
 from dotenv import load_dotenv
-from livekit.agents import Agent, AgentSession, ToolError, function_tool
+from livekit import rtc
+from livekit.agents import Agent, AgentSession, ToolError, function_tool, llm
+from livekit.agents.voice import io
 
 from lessons import RULES_SLOT, _iso, config_id, enabled, lessons, trace_items
 
 load_dotenv(".env.local")
 logger = logging.getLogger("sandbox")
 
+SETTLE_TIMEOUT = 40.0  # per turn
 MAX_PARALLEL_RUNS = 3
 DEFAULT_MAX_TURNS = 12
 DEFAULT_DEADLINE = 90.0
@@ -109,15 +113,86 @@ def _stand_in(
     return stand_in
 
 
+class SilentInput(io.AudioInput):
+    """A microphone that hears silence, paced like real time.
+
+    A full-duplex model such as gpt-live-1 runs on the clock of its incoming audio. With
+    no microphone it never speaks, even when asked, so typed turns need this to be heard.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(label="silence")
+
+    async def __anext__(self) -> rtc.AudioFrame:
+        await asyncio.sleep(0.02)
+        return rtc.AudioFrame(
+            data=bytes(480 * 2),
+            sample_rate=24000,
+            num_channels=1,
+            samples_per_channel=480,
+        )
+
+
+class NullAudioOutput(io.AudioOutput):
+    """Swallows the model's speech and reports it as fully played."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            label="null",
+            capabilities=io.AudioOutputCapabilities(pause=False),
+            sample_rate=None,
+        )
+        self._pushed = 0.0
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await super().capture_frame(frame)
+        self._pushed += frame.duration
+
+    def flush(self) -> None:
+        super().flush()
+        pushed, self._pushed = self._pushed, 0.0
+        self.on_playback_finished(playback_position=pushed, interrupted=False)
+
+    def clear_buffer(self) -> None:
+        pass
+
+
+async def settle(session: AgentSession, agent: Agent, quiet: float = 2.0) -> None:
+    """Wait until the agent is done with a turn.
+
+    A model like gpt-live-1 hands tool work to a backend that runs in the background and
+    speaks about the result when it is done. Without waiting, the next turn (or the end of
+    the run) would cut that work off, and its tool calls would be missing from the log.
+    Done means: no background work, and nothing new in the history for `quiet` seconds.
+    """
+    last, quiet_since = len(session.history.items), time.monotonic()
+    for _ in range(int(SETTLE_TIMEOUT / 0.25)):
+        await asyncio.sleep(0.25)
+        try:
+            busy = agent.duplex_session.background_work_running
+        except RuntimeError:  # not a duplex model: the turn has already finished
+            return
+        size = len(session.history.items)
+        if busy or size != last:
+            last, quiet_since = size, time.monotonic()
+        elif time.monotonic() - quiet_since >= quiet:
+            return
+
+
 async def converse(
     config: dict, instructions: str, tools: list, turns: list[str]
 ) -> tuple[list[dict], str]:
     """Run the scripted turns on the recorded model. Returns trace items and end reason."""
     session = AgentSession(llm=config["model"])
+    if isinstance(session.llm, llm.RealtimeModel):
+        session.input.audio = SilentInput()
+        session.output.audio = NullAudioOutput()
+    agent = Agent(instructions=instructions, tools=tools)
     async with session:
-        await session.start(Agent(instructions=instructions, tools=tools))
+        await session.start(agent)
         for text in turns:
             await session.run(user_input=text)
+            await settle(session, agent)
     return trace_items(session.history), "turns_done"
 
 
