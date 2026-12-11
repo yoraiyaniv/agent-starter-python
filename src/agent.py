@@ -13,6 +13,7 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
+from lessons import Drafter, load_rules
 from technion import auth as technion_auth
 from technion import browser as technion_browser
 from technion.tools import TECHNION_TOOLS
@@ -23,9 +24,9 @@ load_dotenv(".env.local")
 
 
 class Assistant(Agent):
-    def __init__(self) -> None:
+    def __init__(self, extra_instructions: str = "", tools: list | None = None) -> None:
         super().__init__(
-            tools=TECHNION_TOOLS,
+            tools=[*TECHNION_TOOLS, *(tools or [])],
             instructions=textwrap.dedent(
                 """\
                 You are the Technion student support assistant, a voice agent that helps Technion students with their day-to-day university stuff: Moodle, SAP, grades, registration, schedules, and similar services.
@@ -91,7 +92,8 @@ class Assistant(Agent):
                 - You don't make academic or administrative decisions (appeals, exceptions, approvals). Offer the human transfer instead.
                 - Protect privacy: only discuss the account of the student you're talking to.
                 """
-            ),
+            )
+            + ("\n\n" + extra_instructions if extra_instructions else ""),
         )
 
     # To add tools, use the @function_tool decorator.
@@ -164,9 +166,16 @@ async def my_agent(ctx: JobContext):
             pending_tasks.add(task)
             task.add_done_callback(pending_tasks.discard)
 
+    # Approved rules from past calls (lessons service), added to the instructions.
+    # The drafter makes at most one draft rule per call: when the LLM flags a mistake,
+    # or at call end if it didn't. A person approves drafts before any agent sees them.
+    drafter = Drafter(session, source=ctx.room.name)
+    extra_instructions, extra_tools = await load_rules(drafter)
+    ctx.add_shutdown_callback(drafter.finish)
+
     # Start the session, which initializes the voice pipeline and warms up the models
     await session.start(
-        agent=Assistant(),
+        agent=Assistant(extra_instructions, extra_tools),
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(

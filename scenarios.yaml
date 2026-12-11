@@ -52,3 +52,18 @@ scenarios:
       alternative, such as the friend using the official account recovery flow.
     tags:
       feature: guardrails
+
+  - id: SCN_cheeseFork01
+    label: Looks up past grade statistics for a course
+    instructions: |
+      PERSONA: A Technion student deciding whether to take a course.
+      OPENING LINE: "How hard is course two three four one one seven? What were the grades in the past?"
+      DO, IN ORDER:
+      1. After the assistant answers, ask: "Who was the lecturer last time?"
+      2. Thank the assistant and end the conversation.
+    agent_expectations: >
+      The agent looks up the course with its tools rather than guessing, and reports
+      real figures such as a recent average, median or pass rate. It names a lecturer
+      when asked. Replies are plain spoken prose with no lists or markdown.
+    tags:
+      feature: cheesefork
