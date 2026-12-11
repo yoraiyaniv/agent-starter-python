@@ -13,6 +13,7 @@ dependencies = [
     "livekit-plugins-ai-coustics~=0.3",
     "playwright>=1.65.3",
     "python-dotenv",
+    "httpx",
 ]
 
 [dependency-groups]
