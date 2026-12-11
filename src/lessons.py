@@ -1,26 +1,32 @@
 """Connects the agent to the lessons service.
 
-Three pieces (see lessons-service/README.md in talmoffie/ai-club-startup):
+The agent only reports. It never writes lessons itself (see the investigator spec):
 1. Call start: approved rules are added to the instructions.
 2. During the call: an optional `check_before_action` tool, which a person turns on
-   per company. Risky tools should call `lessons().check(...)` inside their own code.
-3. Mistakes: the LLM can call `flag_mistake` mid-call, and at call end a draft is made
-   if none was. Drafts wait for a person to approve them (one draft per call).
+   per company, and `flag_mistake`, which only marks the session as worth a look.
+3. Call end: the full session trace is uploaded; the service investigates it.
 
 Disabled (no-ops) when LESSONS_URL or LESSONS_AGENT_KEY is not set.
 """
 
-import asyncio
+import hashlib
 import json
 import logging
 import os
+from datetime import datetime, timezone
 from functools import cache
+from importlib.metadata import version
 
-from livekit.agents import AgentSession, RunContext, function_tool, inference, llm
+from livekit.agents import AgentSession, RunContext, function_tool, llm
+from livekit.agents.llm import utils as llm_utils
 
 from lessons_client import LessonsClient
 
 logger = logging.getLogger("lessons")
+
+MAX_TOOL_TEXT = 4000  # per tool argument or output string
+MAX_NOTE = 500
+MAX_TRACE_BYTES = 1_000_000
 
 CHECK_INSTRUCTIONS = """
 # Before answers about policy, prices, or fees
@@ -34,20 +40,6 @@ FLAG_INSTRUCTIONS = """
   - The caller sounds frustrated or angry, or repeats themselves because you didn't help.
   - A tool fails, returns an error, or doesn't do what it should.
 - Do this quietly: do not tell the caller, and keep helping them.
-"""
-
-DRAFT_PROMPT = """You review a support call and write at most one rule, only if \
-the agent made a mistake or a customer had to correct it. Most calls need no rule.
-
-Reply with JSON only. If there is no rule: {"rule": null}
-Otherwise: {"rule": {"title": "<imperative sentence>", "when": "<situation it applies to>", \
-"why": "<what went wrong>", "triggers": ["<up to 6 short keywords>"], \
-"evidence": "<short quote or summary>"}}
-
-{note}Never include names, phone numbers, emails, addresses or other personal data.
-
-Transcript (tool calls and results are included; a tool ERROR or a result that \
-contradicts what the agent told the caller is a mistake worth a rule):
 """
 
 
@@ -78,81 +70,182 @@ async def check_before_action(
     return (await lessons().check(action, details)).result
 
 
-MAX_TOOL_TEXT = 500
+def tool_schemas(tools: list) -> list[dict]:
+    """Name, description and parameters of each tool, exactly as the model sees them."""
+    schemas = []
+    for tool in tools:
+        raw = getattr(tool.info, "raw_schema", None)
+        schemas.append(raw or llm_utils.build_legacy_openai_schema(tool)["function"])
+    return sorted(schemas, key=lambda s: s["name"])
 
 
-def transcript_lines(history: llm.ChatContext) -> list[str]:
-    """Messages plus tool calls and their results (errors marked), in order."""
-    lines = []
+RULES_SLOT = "{{RULES}}"
+
+
+def build_config(
+    agent, model: str, extra_instructions: str = "", rules_prompt: str = ""
+) -> dict:
+    """What defines this agent's behavior, apart from the approved rules of the day.
+
+    The instructions are stored in two parts, so a test can rebuild the exact prompt:
+    `instructions` (the agent's own) and `lessons_template` (what the lessons code adds
+    after it, with the rules block replaced by {{RULES}}). Anything that varies per call
+    (the rules, times, the git sha) is left out, so the same agent gets the same id.
+    """
+    instructions = agent.instructions
+    template = ""
+    tail = "\n\n" + extra_instructions
+    if extra_instructions and instructions.endswith(tail):
+        instructions = instructions[: -len(tail)]
+        template = RULES_SLOT + extra_instructions[len(rules_prompt) :]
+    return {
+        "model": model,
+        "model_options": {},
+        "instructions": instructions,
+        "lessons_template": template,
+        "tools": tool_schemas(agent.tools),
+        "livekit_agents": version("livekit-agents"),
+    }
+
+
+def config_id(config: dict) -> str:
+    blob = json.dumps(config, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return "cfg_" + hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+_registered: set[str] = set()  # configs this process already sent to the service
+
+
+def _iso(epoch: float | None = None) -> str:
+    when = (
+        datetime.fromtimestamp(epoch, timezone.utc)
+        if epoch
+        else datetime.now(timezone.utc)
+    )
+    return when.isoformat(timespec="milliseconds")
+
+
+def trace_items(history: llm.ChatContext) -> list[dict]:
+    """Messages, tool calls and tool results, in order. `flag_mistake` is left out."""
+    items = []
     for item in history.items:
+        t = _iso(getattr(item, "created_at", None))
         if item.type == "message":
             if item.role in ("user", "assistant") and item.text_content:
-                lines.append(f"{item.role}: {item.text_content}")
+                items.append(
+                    {
+                        "t": t,
+                        "type": "message",
+                        "role": item.role,
+                        "text": item.text_content,
+                    }
+                )
         elif item.type == "function_call" and item.name != "flag_mistake":
-            lines.append(f"tool call {item.name}: {item.arguments[:MAX_TOOL_TEXT]}")
+            items.append(
+                {
+                    "t": t,
+                    "type": "tool_call",
+                    "call_id": item.call_id,
+                    "name": item.name,
+                    "arguments": item.arguments[:MAX_TOOL_TEXT],
+                }
+            )
         elif item.type == "function_call_output" and item.name != "flag_mistake":
-            status = "ERROR" if item.is_error else "result"
-            lines.append(f"tool {status} {item.name}: {item.output[:MAX_TOOL_TEXT]}")
-    return lines
+            items.append(
+                {
+                    "t": t,
+                    "type": "tool_result",
+                    "call_id": item.call_id,
+                    "name": item.name,
+                    "output": item.output[:MAX_TOOL_TEXT],
+                    "is_error": item.is_error,
+                }
+            )
+    return items
 
 
-class Drafter:
-    """Turns a call's transcript into at most one draft rule per call."""
+def build_trace(
+    history: llm.ChatContext,
+    *,
+    session_id: str,
+    model: str,
+    started_at: str,
+    rules_in_force: list[str],
+    flags: list[dict],
+    ended_reason: str = "",
+    config_id: str = "",
+) -> dict:
+    """The record the service investigates. Oldest items are dropped past 1 MB."""
+    trace = {
+        "session_id": session_id,
+        "agent": "livekit-voice",
+        "agent_version": os.environ.get("AGENT_VERSION") or "unknown",
+        "config_id": config_id,
+        "model": model,
+        "started_at": started_at,
+        "ended_at": _iso(),
+        "ended_reason": ended_reason,
+        "rules_in_force": rules_in_force,
+        "flags": flags,
+        "items": trace_items(history),
+    }
+    while len(json.dumps(trace)) > MAX_TRACE_BYTES and trace["items"]:
+        del trace["items"][: max(1, len(trace["items"]) // 10)]
+    return trace
 
-    def __init__(self, session: AgentSession, source: str) -> None:
+
+class Recorder:
+    """Collects what the service needs to know about one session, and uploads it."""
+
+    def __init__(self, session: AgentSession, session_id: str, model: str) -> None:
         self._session = session
-        self._source = source
-        self._started = False
-        self._task: asyncio.Task | None = None
+        self._session_id = session_id
+        self._model = model
+        self._started_at = _iso()
+        self.rules_in_force: list[str] = []
+        self.rules_prompt = ""
+        self.extra_instructions = ""
+        self.flags: list[dict] = []
+        self.config: dict = {}
+        self.config_id = ""
+
+    def set_config(self, agent) -> None:
+        """Record the exact configuration this session runs with. Call before it starts."""
+        self.config = build_config(
+            agent, self._model, self.extra_instructions, self.rules_prompt
+        )
+        self.config_id = config_id(self.config)
 
     def flag(self, note: str) -> None:
-        """Mid-call trigger. Drafts in the background, once per call."""
-        if self._started:
-            return
-        self._started = True
-        self._task = asyncio.create_task(self._draft(note))
+        """A hint for the service. It never starts anything on its own."""
+        self.flags.append({"at": _iso(), "note": note[:MAX_NOTE]})
+
+    def trace(self, ended_reason: str = "") -> dict:
+        return build_trace(
+            self._session.history,
+            session_id=self._session_id,
+            model=self._model,
+            started_at=self._started_at,
+            rules_in_force=self.rules_in_force,
+            flags=self.flags,
+            ended_reason=ended_reason,
+            config_id=self.config_id,
+        )
 
     async def finish(self) -> None:
-        """Call end. Waits for a flagged draft, or drafts now if nothing was flagged."""
-        if self._task:
-            await self._task
-        elif not self._started:
-            self._started = True
-            await self._draft("")
-
-    async def _draft(self, note: str) -> None:
-        lines = transcript_lines(self._session.history)
-        if len(lines) < 2:
+        """Call end: upload the trace. The service decides whether it needs a lesson."""
+        if not enabled():
             return
-        try:
-            hint = f"The agent flagged a mistake: {note}\n\n" if note else ""
-            ctx = llm.ChatContext()
-            ctx.add_message(
-                role="user",
-                content=DRAFT_PROMPT.format(note=hint) + "\n".join(lines),
-            )
-            raw = (
-                await inference.LLM(model="google/gemma-4-31b-it")
-                .chat(chat_ctx=ctx)
-                .collect()
-            )
-            text = (raw.text or "").strip().removeprefix("```json").removesuffix("```")
-            rule = json.loads(text).get("rule")
-            if not rule:
-                return
-            await lessons().draft(
-                title=rule["title"],
-                when=rule.get("when", ""),
-                why=rule.get("why", ""),
-                triggers=rule.get("triggers"),
-                evidence=rule.get("evidence", ""),
-                source=self._source,
-            )
-        except Exception:
-            logger.exception("could not draft a lesson from the call")
+        trace = self.trace()
+        if len(trace["items"]) < 2:
+            return
+        new_config = self.config_id and self.config_id not in _registered
+        if new_config and await lessons().register_config(self.config_id, self.config):
+            _registered.add(self.config_id)
+        await lessons().upload_session(trace)
 
 
-def flag_mistake_tool(drafter: Drafter):
+def flag_mistake_tool(recorder: Recorder):
     @function_tool
     async def flag_mistake(context: RunContext, what_happened: str) -> str:
         """Record that you made a mistake or the caller corrected you.
@@ -160,20 +253,23 @@ def flag_mistake_tool(drafter: Drafter):
         Args:
             what_happened: One short sentence, without personal data.
         """
-        drafter.flag(what_happened)
+        recorder.flag(what_happened)
         return "Noted. Continue helping the caller."
 
     return flag_mistake
 
 
-async def load_rules(drafter: Drafter) -> tuple[str, list]:
+async def load_rules(recorder: Recorder) -> tuple[str, list]:
     """Extra instructions and tools for a new call. Empty when lessons are disabled."""
     if not enabled():
         return "", []
     active = await lessons().active()
+    recorder.rules_in_force = [x["id"] for x in active.lessons]
+    recorder.rules_prompt = active.prompt
     instructions = active.prompt + "\n" + FLAG_INSTRUCTIONS
-    tools = [flag_mistake_tool(drafter)]
+    tools = [flag_mistake_tool(recorder)]
     if active.check_tool:
         instructions += "\n" + CHECK_INSTRUCTIONS
         tools.append(check_before_action)
+    recorder.extra_instructions = instructions
     return instructions, tools

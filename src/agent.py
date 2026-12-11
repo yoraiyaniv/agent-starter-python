@@ -13,12 +13,14 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
-from lessons import Drafter, load_rules
+from lessons import Recorder, load_rules
 from technion import auth as technion_auth
 from technion import browser as technion_browser
 from technion.tools import TECHNION_TOOLS
 
 logger = logging.getLogger("agent")
+
+LLM_MODEL = "openai/gpt-live-1"
 
 load_dotenv(".env.local")
 
@@ -132,7 +134,7 @@ async def my_agent(ctx: JobContext):
     # GPT-Live replaces the STT, LLM, and TTS pipeline and decides when each turn starts and ends.
     # See https://docs.livekit.io/agents/models/realtime/gpt-live/
     session = AgentSession(
-        llm="openai/gpt-live-1",
+        llm=LLM_MODEL,
     )
 
     # While Microsoft waits for the MFA code, submit it as soon as the student says it, instead of
@@ -167,15 +169,18 @@ async def my_agent(ctx: JobContext):
             task.add_done_callback(pending_tasks.discard)
 
     # Approved rules from past calls (lessons service), added to the instructions.
-    # The drafter makes at most one draft rule per call: when the LLM flags a mistake,
-    # or at call end if it didn't. A person approves drafts before any agent sees them.
-    drafter = Drafter(session, source=ctx.room.name)
-    extra_instructions, extra_tools = await load_rules(drafter)
-    ctx.add_shutdown_callback(drafter.finish)
+    # At call end the full session is uploaded; the service investigates it. The agent
+    # never writes lessons itself, and `flag_mistake` only marks the session as a hint.
+    recorder = Recorder(session, session_id=ctx.room.name, model=LLM_MODEL)
+    extra_instructions, extra_tools = await load_rules(recorder)
+    ctx.add_shutdown_callback(recorder.finish)
+
+    agent = Assistant(extra_instructions, extra_tools)
+    recorder.set_config(agent)
 
     # Start the session, which initializes the voice pipeline and warms up the models
     await session.start(
-        agent=Assistant(extra_instructions, extra_tools),
+        agent=agent,
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(
