@@ -2,7 +2,7 @@
 
 from livekit.agents import ToolError, function_tool
 
-from . import auth, cheesefork, creds, moodle, sap
+from . import auth, cheesefork, moodle, sap
 from .browser import NotLoggedInError
 
 
@@ -13,41 +13,25 @@ def _wrap(err: Exception) -> ToolError:
 
 
 @function_tool
-async def technion_login(name: str | None = None) -> dict:
-    """Log the user into Technion Moodle and SAP with their saved Microsoft account.
+async def technion_login(email: str | None = None, password: str | None = None) -> dict:
+    """Log the user into Technion Moodle and SAP with their Microsoft account.
 
-    Call this when another tool says the user is not logged in. If the result is
-    need_code, ask the user for the six digit code from their authenticator app and
-    pass it to technion_submit_code. If it is need_approval, tell the user to approve
-    the sign-in on their phone and enter the number shown, then call
-    technion_finish_approval.
+    Call this before any Moodle or SAP tool. First call it with no arguments to use
+    the saved login. If it says there is no saved login, ask the user for their
+    email and password and call it again with both: they are then saved on this
+    machine for next time. If the result is need_code, ask the user for the six digit
+    code from their authenticator app and pass it to technion_submit_code. If it is
+    need_approval, tell the user to approve the sign-in on their phone and enter the
+    number shown, then call technion_finish_approval. Never say or repeat the password.
 
     Args:
-        name: The user's first name as saved in the credentials file. Optional if only one person is saved.
+        email: The user's Technion Microsoft email address. Omit to use the saved login.
+        password: The user's Microsoft password, exactly as given. Omit to use the saved login.
     """
     try:
-        return await auth.start_login(name)
+        return await auth.start_login(email.strip() if email else None, password)
     except Exception as e:
         raise _wrap(e) from e
-
-
-@function_tool
-async def technion_save_login(name: str, email: str, password: str) -> str:
-    """Save a person's Microsoft login on this machine so they can be logged in later.
-
-    Only use when the user explicitly asks to save or update their login. Never say
-    or repeat the password back, and never include it in a spoken reply.
-
-    Args:
-        name: The person's first name, used to find the login later.
-        email: Their Technion Microsoft email address.
-        password: Their Microsoft password, exactly as given.
-    """
-    try:
-        creds.add(name.strip(), email.strip(), password)
-    except Exception as e:
-        raise ToolError(f"Could not save the login ({type(e).__name__}).") from None
-    return f"Saved the login for {name.strip()}."
 
 
 @function_tool
@@ -205,7 +189,6 @@ async def course_grade_stats(course_number: str) -> list[dict]:
 
 
 TECHNION_TOOLS = [
-    technion_save_login,
     technion_login,
     technion_submit_code,
     technion_finish_approval,

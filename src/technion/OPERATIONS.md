@@ -5,7 +5,7 @@ site; **seen** = found by clicking through the live portal but not yet automated
 **blocked** = fails today (reason given); **not built** = idea, no code.
 
 Every session starts logged out. Before the first Moodle or SAP request:
-`technion_login(name)` → if it returns `need_code`, ask the user for the six digit
+`technion_login()` (no arguments uses the saved login; the first time, ask the student to spell their email and password and pass both) → if it returns `need_code`, ask the user for the six digit
 authenticator code → `technion_submit_code(code)`. One login covers Moodle and SAP.
 Never say or repeat a password. CheeseFork needs no login.
 
@@ -132,27 +132,28 @@ All tools live in `src/technion/tools.py` and are registered on the agent throug
 
 **Read-only guarantee:** no tool registers, deregisters, submits, edits or sends
 anything on Moodle, SAP or CheeseFork. The only write anywhere is
-`technion_save_login`, which writes to a local file on this machine.
+`technion_login` saving the login to a local file on this machine.
 
 ## Login (module `auth.py`, `creds.py`)
 
 | Tool (tools.py line) | Signature | What it does | Status |
 |---|---|---|---|
-| `technion_login` (:15) | `(name: str \| None = None) -> dict` | Looks up the saved Microsoft login for `name` (or `TECHNION_USER`, or the only saved person), opens Moodle's "Technion Account" sign-in, types email and password. Returns `{"status": "logged_in"}`, `{"status": "need_code"}`, or `{"status": "need_approval", "number": "NN"}`. | **verified** (need_code path) |
-| `technion_submit_code` (:53) | `(code: str) -> dict` | Types the six digit code, waits for Microsoft's answer. Returns `logged_in`, or `need_code` with `error` if rejected. Codes expire in about 30 seconds: enter promptly. | **verified** |
-| `technion_finish_approval` (:66) | `() -> dict` | For accounts that use "approve on phone, tap this number": waits up to 60 s for the approval, then returns `logged_in`. | **untested** (your account uses codes) |
-| `technion_save_login` (:34) | `(name: str, email: str, password: str) -> str` | Saves or updates a person in `~/.technion-agent/credentials.json` (plain text, owner-only). Only on explicit request. The password passes through speech, the model and session logs. | **verified** (dummy data) |
+| `technion_login` (:15) | `(email: str \| None = None, password: str \| None = None) -> dict` | With no arguments, uses the saved login. With both, saves them as the single "default" login in `~/.technion-agent/credentials.json` (plain text, owner-only) and logs in. Opens Moodle's "Technion Account" sign-in and types them. Returns `{"status": "logged_in"}`, `{"status": "need_code"}`, or `{"status": "need_approval", "number": "NN"}`. | **verified** (need_code path) |
+| `technion_submit_code` (:37) | `(code: str) -> dict` | Types the six digit code, waits for Microsoft's answer. Returns `logged_in`, or `need_code` with `error` if rejected. Codes expire in about 30 seconds: enter promptly. | **verified** |
+| `technion_finish_approval` (:50) | `() -> dict` | For accounts that use "approve on phone, tap this number": waits up to 60 s for the approval, then returns `logged_in`. | **untested** (the tested account uses codes) |
 
-Notes: sessions are never saved to disk; the browser closes when the agent session
-ends (`agent.py` shutdown callback). One login covers Moodle and SAP.
+Notes: there is one saved login per machine (no per-person names). A spoken
+password passes through speech-to-text, the model and session logs. Sessions are
+never saved to disk; the browser closes when the agent session ends (`agent.py`
+shutdown callback). One login covers Moodle and SAP.
 
 ## Moodle (module `moodle.py`)
 
 | Tool | Signature | Returns | Status |
 |---|---|---|---|
-| `moodle_upcoming_deadlines` (:75) | `(days: int = 14) -> list[dict]` | up to 30 events: `title`, `course`, `due` (e.g. "Tuesday 15/12 23:59"), `url` | **verified** |
-| `moodle_list_courses` (:88) | `() -> list[dict]` | in-progress courses: `id`, `name`, `url` | **verified** |
-| `moodle_course_announcements` (:97) | `(course_id: int) -> str` | first 2500 characters of the announcements forum page | **verified** |
+| `moodle_upcoming_deadlines` (:59) | `(days: int = 14) -> list[dict]` | up to 30 events: `title`, `course`, `due` (e.g. "Tuesday 15/12 23:59"), `url` | **verified** |
+| `moodle_list_courses` (:72) | `() -> list[dict]` | in-progress courses: `id`, `name`, `url` | **verified** |
+| `moodle_course_announcements` (:81) | `(course_id: int) -> str` | first 2500 characters of the announcements forum page | **verified** |
 
 Moodle was verified with the earlier headless browser; the agent now uses a visible
 Chrome (needed for SAP), so re-run these once after the next login.
@@ -166,19 +167,19 @@ use.
 
 | Tool | Signature | Intended | Real status |
 |---|---|---|---|
-| `sap_grades` (:110) | `() -> str` | grades | **blocked**: the portal's "My grades" app errors for this account |
-| `sap_schedule` (:119) | `() -> str` | registered courses and schedule | rewrite to "My courses" app (opens fine) |
-| `sap_list_apps` (:128) | `() -> list[str]` | list portal tiles | rewrite: tiles are inside frames under Campus |
-| `sap_read_app` (:137) | `(keyword: str) -> str` | open a tile by title, read text | rewrite as above |
-| `sap_course_details` (:153) | `(course_number: str) -> str` | SAP course page for this semester | unverified URL scheme (taken from CheeseFork's links) |
+| `sap_grades` (:94) | `() -> str` | grades | **blocked**: the portal's "My grades" app errors for this account |
+| `sap_schedule` (:103) | `() -> str` | registered courses and schedule | rewrite to "My courses" app (opens fine) |
+| `sap_list_apps` (:112) | `() -> list[str]` | list portal tiles | rewrite: tiles are inside frames under Campus |
+| `sap_read_app` (:121) | `(keyword: str) -> str` | open a tile by title, read text | rewrite as above |
+| `sap_course_details` (:137) | `(course_number: str) -> str` | SAP course page for this semester | unverified URL scheme (taken from CheeseFork's links) |
 
 ## CheeseFork (module `cheesefork.py`, no login)
 
 | Tool | Signature | Returns | Status |
 |---|---|---|---|
-| `find_course` (:168) | `(query: str) -> list[dict]` | up to 8 matches in the current semester: `course_number`, `name`, `faculty`, `credits` | **verified** |
-| `course_info` (:181) | `(course_number: str) -> dict` | summary plus `semester`, `prerequisites`, `staff`, `exam_a`, `exam_b`, `syllabus` (600 chars), `schedule[]` (`group`, `type`, `day`, `time`, `building`, `room`, `teacher`) | **verified** |
-| `course_grade_stats` (:194) | `(course_number: str) -> list[dict]` | last 4 semesters: `semester`, `lecturer`, `students`, `passPercent`, `average`, `median` | **verified** |
+| `find_course` (:152) | `(query: str) -> list[dict]` | up to 8 matches in the current semester: `course_number`, `name`, `faculty`, `credits` | **verified** |
+| `course_info` (:165) | `(course_number: str) -> dict` | summary plus `semester`, `prerequisites`, `staff`, `exam_a`, `exam_b`, `syllabus` (600 chars), `schedule[]` (`group`, `type`, `day`, `time`, `building`, `room`, `teacher`) | **verified** |
+| `course_grade_stats` (:178) | `(course_number: str) -> list[dict]` | last 4 semesters: `semester`, `lecturer`, `students`, `passPercent`, `average`, `median` | **verified** |
 
 Limits: current semester only (the module function takes a `semester` argument,
 the tool does not expose it); histograms exist only for courses students shared;
@@ -191,8 +192,8 @@ student reviews are not public.
   `creds.py`, `config.py` (`MOODLE_URL`, `SAP_URL`, `TECHNION_CREDS_FILE`).
 - Needs: Google Chrome installed, `playwright` (in `pyproject.toml`), Python 3.13
   (the project forbids 3.15, which is what `uv` picks by default here).
-- Add a person: `uv run --python 3.13 python -m technion.creds add <name> <email>`
-  in a normal terminal (password prompt needs a real terminal).
+- Saved login: the agent asks for it on first use; or add one by hand with
+  `uv run --python 3.13 python -m technion.creds add default <email>` in a normal terminal.
 - Not done: SAP tool rewrite, Moodle assignment details and gradebook, a
   `grades.technion.ac.il` tool, the `Dockerfile` (no Chrome, so cloud deploy
   won't work), the simulation scenario run (needs `lk cloud auth`).

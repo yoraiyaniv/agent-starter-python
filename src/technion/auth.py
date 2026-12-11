@@ -63,9 +63,13 @@ async def _advance(page: Page, timeout: float = 45) -> dict:
     raise TimeoutError(f"Login stalled on {page.url[:80]}")
 
 
-async def start_login(name: str | None = None) -> dict:
+async def start_login(email: str | None = None, password: str | None = None) -> dict:
+    """Log in with the given login, saving it, or with the saved one if none is given."""
     global _pending
-    email, password = creds.load(name)
+    if email and password:
+        creds.add("default", email, password)
+    else:
+        email, password = creds.load("default")
     ctx = await get_context()
     page = await ctx.new_page()
     await page.goto(f"{MOODLE_URL}/my/", wait_until="domcontentloaded")

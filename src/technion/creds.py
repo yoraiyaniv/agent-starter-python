@@ -25,7 +25,7 @@ def names() -> list[str]:
 def load(name: str | None = None) -> tuple[str, str]:
     people = {k.lower(): v for k, v in _read().items()}
     if not people:
-        raise LookupError("No saved logins. Add one with `python -m technion.creds`.")
+        raise LookupError("No saved login. Ask the user for their email and password.")
     name = (name or os.getenv("TECHNION_USER") or "").strip().lower()
     if not name and len(people) == 1:
         name = next(iter(people))
