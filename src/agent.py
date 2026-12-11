@@ -15,14 +15,17 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
+from lessons import Drafter, load_rules
+
 logger = logging.getLogger("agent")
 
 load_dotenv(".env.local")
 
 
 class Assistant(Agent):
-    def __init__(self) -> None:
+    def __init__(self, extra_instructions: str = "", tools: list | None = None) -> None:
         super().__init__(
+            tools=tools or [],
             # A Large Language Model (LLM) is your agent's brain, processing user input and generating a response
             # See all available models at https://docs.livekit.io/agents/models/llm/
             llm=inference.LLM(model="google/gemma-4-31b-it"),
@@ -67,7 +70,8 @@ class Assistant(Agent):
                 - For medical, legal, or financial topics, provide general information only and suggest consulting a qualified professional.
                 - Protect privacy and minimize sensitive data.
                 """
-            ),
+            )
+            + ("\n\n" + extra_instructions if extra_instructions else ""),
         )
 
     # To add tools, use the @function_tool decorator.
@@ -142,9 +146,16 @@ async def my_agent(ctx: JobContext):
         expressive=True,
     )
 
+    # Approved rules from past calls (lessons service), added to the instructions.
+    # The drafter makes at most one draft rule per call: when the LLM flags a mistake,
+    # or at call end if it didn't. A person approves drafts before any agent sees them.
+    drafter = Drafter(session, source=ctx.room.name)
+    extra_instructions, extra_tools = await load_rules(drafter)
+    ctx.add_shutdown_callback(drafter.finish)
+
     # Start the session, which initializes the voice pipeline and warms up the models
     await session.start(
-        agent=Assistant(),
+        agent=Assistant(extra_instructions, extra_tools),
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(
