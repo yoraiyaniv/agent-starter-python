@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
 
@@ -20,7 +21,11 @@ async def get_context() -> BrowserContext:
     async with _lock:
         if _context is None:
             _pw = await async_playwright().start()
-            _browser = await _pw.chromium.launch(headless=True)
+            # SAP's portal drops connections from headless browsers (even real
+            # Chrome), so run the installed Chrome in a normal visible window.
+            _browser = await _pw.chromium.launch(
+                channel="chrome", headless=os.getenv("TECHNION_HEADLESS") == "1"
+            )
             _context = await _browser.new_context(locale="he-IL")
         return _context
 
