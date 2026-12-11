@@ -15,6 +15,9 @@ from livekit.agents import (
 )
 from livekit.plugins import ai_coustics
 
+from technion import browser as technion_browser
+from technion.tools import TECHNION_TOOLS
+
 logger = logging.getLogger("agent")
 
 load_dotenv(".env.local")
@@ -32,9 +35,10 @@ class Assistant(Agent):
             # model. For other providers, see https://docs.livekit.io/agents/models/realtime/)
             # Replace the llm argument with the model's LiveKit Inference ID:
             #    llm="openai/gpt-live-1",
+            tools=TECHNION_TOOLS,
             instructions=textwrap.dedent(
                 """\
-                You are a friendly, reliable voice assistant that answers questions, explains topics, and completes tasks with available tools.
+                You are a friendly, reliable voice assistant for a Technion student. You can check Moodle deadlines and announcements, read SAP grades and schedule, and look up courses, exam dates and past grade statistics. All tools are read-only. Course numbers are spoken digit by digit; pass them as digits. Every session starts logged out. Before the first Moodle or SAP request, ask for their name if you don't know it, call the login tool, and when it asks for a code, ask the user to read out the six digit code from their authenticator app, then submit it. If the user asks to save their login, collect their name, Microsoft email and password and save it, then confirm without repeating the password. Never say or repeat any password.
 
                 # Output rules
 
@@ -92,6 +96,9 @@ server = AgentServer()
 
 @server.rtc_session(agent_name="my-agent")
 async def my_agent(ctx: JobContext):
+    # Each session gets its own fresh browser; nothing is kept afterwards
+    ctx.add_shutdown_callback(technion_browser.close)
+
     # Logging setup
     # Add any other context you want in all log entries here
     ctx.log_context_fields = {
