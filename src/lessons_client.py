@@ -128,7 +128,8 @@ class LessonsClient:
         async def go():
             r = await self._http.request(method, path, json=json, headers=headers)
             r.raise_for_status()
-            return r.json()
+            # PUT /v1/agent-configs answers 204 with no body.
+            return r.json() if r.content else {}
 
         # wait_for caps the whole call (DNS, connect, TLS, send, read), not each step.
         return await asyncio.wait_for(go(), timeout=timeout)
@@ -252,14 +253,21 @@ class LessonsClient:
             return False
 
     async def get_config(self, config_id: str) -> dict:
-        """The full agent config registered under this id. Raises on any failure."""
-        return await self._call(
+        """The full agent config registered under this id. Raises on any failure.
+
+        The service wraps it as {config_id, config, first_seen, last_seen}; this
+        returns only the config, so config_id(result) gives back the same id."""
+        d = await self._call(
             "GET", f"/v1/agent-configs/{config_id}", self.other_timeout
         )
+        return d["config"]
 
     async def active_for_test(self, test_id: str, limit: int = 15) -> Active:
         """Rules as a test sees them. Never cached; raises on failure, so a test can't
         silently run without the bank it is meant to use."""
+        if not test_id:
+            # No header would mean the live rules, not the test's.
+            raise ValueError("active_for_test needs a test_id")
         d = await self._call(
             "GET",
             f"/v1/lessons/active?limit={limit}",
