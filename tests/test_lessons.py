@@ -198,3 +198,44 @@ async def test_finish_registers_the_config_once_and_references_it(monkeypatch) -
 
     assert len(registered) == 1
     assert sent[0]["config_id"] == sent[1]["config_id"] == registered[0]
+
+
+async def test_client_reads_the_service_answers_for_configs() -> None:
+    """The service answers PUT with 204 (no body) and wraps GET as
+    {config_id, config, first_seen, last_seen}."""
+    config = {"instructions": "be brief", "tools": [], "model_options": {}}
+    cid = lessons.config_id(config)
+    stored: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            stored["config"] = json.loads(request.content)
+            return httpx.Response(204)
+        return httpx.Response(
+            200,
+            json={
+                "config_id": cid,
+                "config": stored["config"],
+                "first_seen": 1.0,
+                "last_seen": 1.0,
+            },
+        )
+
+    client = LessonsClient(
+        "http://lessons.test", "key", transport=httpx.MockTransport(handler)
+    )
+    assert await client.register_config(cid, config) is True
+    got = await client.get_config(cid)
+    assert got == config
+    assert lessons.config_id(got) == cid
+
+
+async def test_active_for_test_refuses_an_empty_test_id() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must not reach the service")
+
+    client = LessonsClient(
+        "http://lessons.test", "key", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(ValueError):
+        await client.active_for_test("")
